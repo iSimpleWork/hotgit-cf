@@ -212,7 +212,7 @@ export default {
  * @param {string} githubToken
  * @param {number} perPage
  */
-async function githubSearch(query, sort, githubToken, perPage = 100) {
+async function githubSearch(query, sort, githubToken, perPage = 100, page = 1) {
   const headers = {
     Accept: 'application/vnd.github.v3+json',
     'User-Agent': USER_AGENT,
@@ -224,7 +224,7 @@ async function githubSearch(query, sort, githubToken, perPage = 100) {
     sort,
     order: 'desc',
     per_page: String(perPage),
-    page: '1',
+    page: String(page),
   });
 
   const res = await fetch(`${GITHUB_API}/search/repositories?${params}`, {
@@ -238,6 +238,29 @@ async function githubSearch(query, sort, githubToken, perPage = 100) {
   }
   const data = await res.json();
   return data.items || [];
+}
+
+function getTopRepoLimit(env) {
+  const limit = Number(env.TOP_REPO_LIMIT);
+  return Number.isInteger(limit) && limit > 0 && limit <= 1000 ? limit : 100;
+}
+
+async function githubSearchTopRepos(query, sort, githubToken, limit) {
+  const repos = [];
+  const seen = new Set();
+  const pageSize = Math.min(100, limit);
+  for (let page = 1; page <= Math.ceil(limit / pageSize); page++) {
+    const items = await githubSearch(query, sort, githubToken, pageSize, page);
+    for (const repo of items) {
+      if (!seen.has(repo.full_name)) {
+        seen.add(repo.full_name);
+        repos.push(repo);
+      }
+    }
+    if (items.length < pageSize || repos.length >= limit) break;
+    if (page < Math.ceil(limit / pageSize)) await new Promise(resolve => setTimeout(resolve, 2200));
+  }
+  return repos.slice(0, limit);
 }
 
 async function githubRepo(fullName, githubToken) {
@@ -526,13 +549,13 @@ function sinceDate(days) {
 }
 
 /** 爬取所有榜单 */
-async function fetchAll(db, githubToken, prefetchedDailyRepos = null) {
+async function fetchAll(db, githubToken, prefetchedDailyRepos = null, env = {}) {
   const tasks = [
     { name: 'star_daily',   fn: () => prefetchedDailyRepos || fetchPotentialDailyRepos(db, githubToken) },
     { name: 'star_weekly',  fn: () => githubSearch('stars:>100',             'stars', githubToken) },
     { name: 'star_monthly', fn: () => githubSearch('stars:>100',              'stars', githubToken) },
-    { name: 'top_stars',    fn: () => githubSearch('stars:>1000',           'stars', githubToken) },
-    { name: 'top_forks',    fn: () => githubSearch('forks:>500',            'forks', githubToken) },
+    { name: 'top_stars',    fn: () => githubSearchTopRepos('stars:>1000', 'stars', githubToken, getTopRepoLimit(env)) },
+    { name: 'top_forks',    fn: () => githubSearchTopRepos('forks:>500', 'forks', githubToken, getTopRepoLimit(env)) },
   ];
 
   const result = {};
@@ -541,7 +564,7 @@ async function fetchAll(db, githubToken, prefetchedDailyRepos = null) {
     const items = await fn();
     result[name] = name === 'star_daily'
       ? items
-      : items.slice(0, 100).map((r, i) => fmtRepo(r, name, i + 1));
+      : items.map((r, i) => fmtRepo(r, name, i + 1));
     // 间隔 1 秒
     await new Promise(r => setTimeout(r, 1000));
   }
@@ -596,8 +619,8 @@ async function runCrawl(env) {
     { name: 'star_daily',   fn: () => dailyHistoryPool.slice(0, 100) },
     { name: 'star_weekly',  fn: () => githubSearch('stars:>100',   'stars', githubToken) },
     { name: 'star_monthly', fn: () => githubSearch('stars:>100',   'stars', githubToken) },
-    { name: 'top_stars',    fn: () => githubSearch('stars:>1000',  'stars', githubToken) },
-    { name: 'top_forks',    fn: () => githubSearch('forks:>500',   'forks', githubToken) },
+    { name: 'top_stars',    fn: () => githubSearchTopRepos('stars:>1000', 'stars', githubToken, getTopRepoLimit(env)) },
+    { name: 'top_forks',    fn: () => githubSearchTopRepos('forks:>500', 'forks', githubToken, getTopRepoLimit(env)) },
   ];
 
   for (const task of tasks) {
@@ -605,9 +628,9 @@ async function runCrawl(env) {
       const items = await task.fn();
       const repos = task.name === 'star_daily'
         ? items
-        : items.slice(0, 100).map((r, i) => fmtRepo(r, task.name, i + 1));
+        : items.map((r, i) => fmtRepo(r, task.name, i + 1));
       await saveStarsHistory(env.DB, repos, today);
-      await translateAndSaveRepos(env.DB, repos);
+      await translateAndSaveRepos(env.DB, repos, task.name.startsWith('top_') ? 3 : 1);
       await saveRepos(env.DB, repos, today);
       await logCrawl(env.DB, today, task.name, repos.length, 'ok', '');
       console.log(`[crawl] ${task.name}: ${repos.length} saved`);
@@ -696,25 +719,30 @@ function getInsightHistoryDate(category, crawlDate) {
   return getHistoryDate(crawlDate, 1);
 }
 
-async function translateAndSaveRepos(db, repos) {
-  for (const r of repos) {
-    const nameText = r.full_name || '';
-    const descText = r.description || '';
-    const isZh = /[\u4e00-\u9fa5]/.test(descText) || /[\u4e00-\u9fa5]/.test(nameText);
-    const targetLang = isZh ? 'en' : 'zh';
-    
-    if (nameText && !r.translated_name) {
-      const nameToTranslate = nameText.split('/')[1] || nameText;
-      r.translated_name = await translateText(db, nameToTranslate, targetLang);
+async function translateAndSaveRepos(db, repos, concurrency = 1) {
+  let next = 0;
+  const translateNext = async () => {
+    while (next < repos.length) {
+      const r = repos[next++];
+      const nameText = r.full_name || '';
+      const descText = r.description || '';
+      const isZh = /[\u4e00-\u9fa5]/.test(descText) || /[\u4e00-\u9fa5]/.test(nameText);
+      const targetLang = isZh ? 'en' : 'zh';
+
+      if (nameText && !r.translated_name) {
+        const nameToTranslate = nameText.split('/')[1] || nameText;
+        r.translated_name = await translateText(db, nameToTranslate, targetLang);
+      }
+
+      if (descText && !r.translated_desc) {
+        r.translated_desc = await translateText(db, descText, targetLang);
+      }
+
+      // 间隔避免 API 限流
+      await new Promise(x => setTimeout(x, 200));
     }
-    
-    if (descText && !r.translated_desc) {
-      r.translated_desc = await translateText(db, descText, targetLang);
-    }
-    
-    // 间隔避免 API 限流
-    await new Promise(x => setTimeout(x, 200));
-  }
+  };
+  await Promise.all(Array.from({ length: concurrency }, translateNext));
 }
 
 async function logCrawl(db, crawlDate, category, count, status, message) {
@@ -2003,8 +2031,8 @@ async function pageForceUpdate(env) {
     { name: 'star_daily',   label: CATEGORY_LABELS.star_daily,   fn: () => fetchPotentialDailyRepos(env.DB, env.GITHUB_TOKEN || '') },
     { name: 'star_weekly',  label: CATEGORY_LABELS.star_weekly,  fn: () => githubSearch('stars:>100',            'stars', env.GITHUB_TOKEN || '') },
     { name: 'star_monthly', label: CATEGORY_LABELS.star_monthly, fn: () => githubSearch('stars:>100',             'stars', env.GITHUB_TOKEN || '') },
-    { name: 'top_stars',    label: CATEGORY_LABELS.top_stars,    fn: () => githubSearch('stars:>1000',           'stars', env.GITHUB_TOKEN || '') },
-    { name: 'top_forks',    label: CATEGORY_LABELS.top_forks,    fn: () => githubSearch('forks:>500',            'forks', env.GITHUB_TOKEN || '') },
+    { name: 'top_stars',    label: CATEGORY_LABELS.top_stars,    fn: () => githubSearchTopRepos('stars:>1000', 'stars', env.GITHUB_TOKEN || '', getTopRepoLimit(env)) },
+    { name: 'top_forks',    label: CATEGORY_LABELS.top_forks,    fn: () => githubSearchTopRepos('forks:>500', 'forks', env.GITHUB_TOKEN || '', getTopRepoLimit(env)) },
   ];
 
   for (const task of tasks) {
@@ -2013,8 +2041,8 @@ async function pageForceUpdate(env) {
       const items = await task.fn();
       const repos = task.name === 'star_daily'
         ? items
-        : items.slice(0, 100).map((r, i) => fmtRepo(r, task.name, i + 1));
-      await translateAndSaveRepos(env.DB, repos);
+        : items.map((r, i) => fmtRepo(r, task.name, i + 1));
+      await translateAndSaveRepos(env.DB, repos, task.name.startsWith('top_') ? 3 : 1);
       await saveRepos(env.DB, repos, today);
       await logCrawl(env.DB, today, task.name, repos.length, 'ok', '');
       results.push({ name: task.name, label: task.label, count: repos.length, ok: true, ms: Date.now() - t0 });

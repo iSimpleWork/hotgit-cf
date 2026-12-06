@@ -23,3 +23,4 @@ crons = ["0 20 * * *"]
 [vars]
 ENVIRONMENT = "production"
 DOMAIN = "www.hotgit.org"
+TOP_REPO_LIMIT = "500"

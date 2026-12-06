@@ -136,6 +136,8 @@ GitHub Actions 会先运行 `bash deploy.sh --validate`，再运行同一份 `ba
 
 ## API 接口
 
+Star 总榜和 Fork 总榜的抓取数量由 Worker 环境变量 `TOP_REPO_LIMIT` 控制。缺失、为空或无效时默认 100；支持 1 到 1000 的整数（GitHub Search 结果上限）。当前生产配置为 `500`，每榜分 5 页抓取，每页 100 条。修改 `wrangler.toml` 的 `[vars]` 后部署即可生效。日增、周增、月增榜保留 100 条；历史日期的数据不会自动扩充，新数量从下次抓取生效。网页/API 仍按每页最多 100 条分页展示。
+
 | 接口 | 说明 |
 |---|---|
 | `GET /` | 首页 |
